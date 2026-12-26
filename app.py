@@ -1,8 +1,12 @@
 # ==============================================================================
 # Passenger Flow & Terminal Capacity Dashboard (Streamlit - Executive Edition)
-# Liest data/processed/flights_enriched.parquet (lokal) bzw.
-# data/processed/flights_demo.parquet (Fallback für Streamlit Community Cloud).
+# Zweck: Visualisiert Flugverkehr, Pünktlichkeit (D-SLA), Routen/Airlines sowie
+#        Datenqualität auf Basis von Parquet-Exporten aus der Pipeline.
+# Datenquellen:
+#   1. Lokal bevorzugt: data/processed/flights_enriched.parquet (Vollstand)
+#   2. Cloud-Fallback: data/processed/flights_demo.parquet (kompakter Slice)
 # ==============================================================================
+
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -10,6 +14,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+# Basis-Konfiguration der Seite (muss der erste Streamlit-Befehl im Skript sein).
 st.set_page_config(
     page_title="Aviation Capacity & Terminal Flow Analytics",
     page_icon="✈️",
@@ -17,35 +22,51 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# --- Executive Light Theme & KPI-Cards ---
+# ------------------------------------------------------------------------------
+# Styling (CSS)
+# Hinweis: Streamlit rendert Widgets teils mit eigenen Schatten/Themes.
+# Mit !important erzwingen wir klare Kontraste für Header, KPIs, Tabs und Tags.
+# ------------------------------------------------------------------------------
 st.markdown(
     """
     <style>
+        /* Gesamter App-Hintergrund im hellen Executive-Look */
         .stApp {
             background-color: #F4F6F9;
-            color: #111827;
+            color: #0F233C;
         }
+
+        /* Linke Sidebar in Dunkelblau */
         [data-testid="stSidebar"] {
             background-color: #0F233C;
         }
         [data-testid="stSidebar"] * {
             color: #E5E7EB !important;
         }
-        /* Multiselect-Tags in der Sidebar im passenden Dunkelblau */
-        [data-testid="stSidebar"] span[data-baseweb="tag"] {
+
+        /* Multiselect-Tags (sowohl in Sidebar als auch ggf. im Hauptbereich) */
+        span[data-baseweb="tag"] {
             background-color: #1E3A5F !important;
             border: 1px solid #3B6291 !important;
-            color: #F9FAFB !important;
+            color: #FFFFFF !important;
         }
-        /* Tabs: klare Dunkelfarbe für inaktive und aktive Tabs */
-        button[data-baseweb="tab"] {
-            color: #374151 !important;
+        span[data-baseweb="tag"] span {
+            color: #FFFFFF !important;
+        }
+
+        /* Tabs: inaktive Tabs gut lesbar dunkelgrau, aktiver Tab tiefblau */
+        button[data-baseweb="tab"],
+        button[data-baseweb="tab"] p {
+            color: #334155 !important;
+            opacity: 1 !important;
             font-weight: 600 !important;
         }
-        button[data-baseweb="tab"]:hover {
+        button[data-baseweb="tab"]:hover,
+        button[data-baseweb="tab"]:hover p {
             color: #0F233C !important;
         }
-        button[data-baseweb="tab"][aria-selected="true"] {
+        button[data-baseweb="tab"][aria-selected="true"],
+        button[data-baseweb="tab"][aria-selected="true"] p {
             color: #0F233C !important;
             font-weight: 800 !important;
         }
@@ -56,6 +77,8 @@ st.markdown(
         [data-testid="stTabs"] [data-baseweb="tab-border"] {
             background-color: #CBD5E1 !important;
         }
+
+        /* Kopfbereich */
         .header-bar {
             background: #FFFFFF;
             border: 1px solid #E5E7EB;
@@ -89,6 +112,8 @@ st.markdown(
             font-size: 0.82rem;
             font-weight: 600;
         }
+
+        /* KPI-Karten */
         .kpi-card {
             background: #FFFFFF;
             border: 1px solid #E5E7EB;
@@ -98,7 +123,7 @@ st.markdown(
         }
         .kpi-label {
             font-size: 0.82rem;
-            color: #6B7280;
+            color: #4B5563;
             font-weight: 600;
             margin-bottom: 6px;
         }
@@ -138,18 +163,15 @@ st.markdown(
             padding: 3px 8px;
             border-radius: 6px;
         }
-        .section-card {
-            background: #FFFFFF;
-            border: 1px solid #E5E7EB;
-            border-radius: 12px;
-            padding: 16px 18px;
-            margin-bottom: 14px;
-        }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
+# ------------------------------------------------------------------------------
+# Pfade & Datenladen
+# ------------------------------------------------------------------------------
+# PROJECT_ROOT zeigt immer auf den Ordner, in dem app.py liegt (auch in der Cloud).
 PROJECT_ROOT = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd()
 FLIGHTS_PATH = PROJECT_ROOT / "data" / "processed" / "flights_enriched.parquet"
 DEMO_FLIGHTS_PATH = PROJECT_ROOT / "data" / "processed" / "flights_demo.parquet"
@@ -159,20 +181,32 @@ DAILY_PATH = PROJECT_ROOT / "data" / "processed" / "daily_airport_kpis.parquet"
 @st.cache_data(show_spinner="Lade Parquet-Daten...")
 def load_data(
     flights_path: Path, daily_path: Path
-) -> tuple[pd.DataFrame, pd.DataFrame | None]:
-    source = flights_path if flights_path.exists() else DEMO_FLIGHTS_PATH
-    if not source.exists():
+) -> tuple[pd.DataFrame, pd.DataFrame | None, str]:
+    """
+    Lädt die Flugdaten aus Parquet.
+    Nutzt lokal den vollen Export (flights_enriched.parquet) und fällt auf
+    Streamlit Cloud automatisch auf flights_demo.parquet zurück.
+    Gibt zusätzlich den Namen der verwendeten Quelle für die Fehlersuche zurück.
+    """
+    if flights_path.exists():
+        source = flights_path
+    elif DEMO_FLIGHTS_PATH.exists():
+        source = DEMO_FLIGHTS_PATH
+    else:
+        # Klare Meldung statt unleserlichem FileNotFoundError im Cloud-Browser.
         st.warning(
             "Kein Parquet-Export gefunden. Bitte `data/processed/flights_demo.parquet` "
             "committen oder im Notebook `flights_enriched.parquet` erzeugen."
         )
         st.stop()
+
     df = pd.read_parquet(source)
     daily = pd.read_parquet(daily_path) if daily_path.exists() else None
-    return df, daily
+    return df, daily, source.name
 
 
 def pick_col(df: pd.DataFrame, candidates: list[str]) -> str | None:
+    """Gibt den ersten existierenden Spaltennamen aus einer Kandidatenliste zurück."""
     for c in candidates:
         if c in df.columns:
             return c
@@ -180,7 +214,13 @@ def pick_col(df: pd.DataFrame, candidates: list[str]) -> str | None:
 
 
 def derive_time_features(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Normalisiert Datum, Abflugstunde, Wochentag, Airline und Passagierzahl,
+    damit das Dashboard mit unterschiedlichen Schema-Varianten robust läuft.
+    """
     out = df.copy()
+
+    # 1. Datum parsen
     date_col = pick_col(out, ["flight_date", "date", "fl_date", "scheduled_departure"])
     dt = (
         pd.to_datetime(out[date_col], errors="coerce")
@@ -188,6 +228,7 @@ def derive_time_features(df: pd.DataFrame) -> pd.DataFrame:
         else pd.Series(pd.NaT, index=out.index)
     )
 
+    # 2. Abflugstunde (0-23) ermitteln
     hour_col = pick_col(out, ["dep_hour", "sched_dep_hour", "hour"])
     if hour_col:
         hour = pd.to_numeric(out[hour_col], errors="coerce").clip(0, 23)
@@ -206,6 +247,7 @@ def derive_time_features(df: pd.DataFrame) -> pd.DataFrame:
     out["_date"] = dt
     out["_hour"] = hour
 
+    # 3. Wochentag in fester Reihenfolge (Montag -> Sonntag)
     dow_col = pick_col(out, ["day_of_week", "dayofweek", "weekday"])
     order = [
         "Monday",
@@ -234,6 +276,7 @@ def derive_time_features(df: pd.DataFrame) -> pd.DataFrame:
     else:
         out["_dow"] = pd.Categorical([np.nan] * len(out))
 
+    # 4. Airline-Label mit Fallback auf Carrier-Code
     airline_col = pick_col(
         out, ["airline_name", "airline", "op_unique_carrier", "reporting_airline", "carrier"]
     )
@@ -247,6 +290,7 @@ def derive_time_features(df: pd.DataFrame) -> pd.DataFrame:
     else:
         out["_airline"] = "Unknown"
 
+    # 5. Passagiervolumen (echt oder Proxy aus Sitzplätzen / Default)
     pax_col = pick_col(out, ["passengers", "pax", "est_passengers"])
     if pax_col:
         out["_pax"] = pd.to_numeric(out[pax_col], errors="coerce").fillna(0)
@@ -262,16 +306,33 @@ def derive_time_features(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-flights_raw, daily_stats = load_data(FLIGHTS_PATH, DAILY_PATH)
+def style_fig(fig: go.Figure, height: int = 360) -> go.Figure:
+    """Erzwingt ein helles Plotly-Layout, damit Charts nicht dunkel kippen."""
+    fig.update_layout(
+        template="plotly_white",
+        paper_bgcolor="#FFFFFF",
+        plot_bgcolor="#FFFFFF",
+        font=dict(color="#0F233C"),
+        height=height,
+        margin=dict(l=10, r=10, t=24, b=10),
+    )
+    return fig
+
+
+# Daten laden und aufbereiten
+flights_raw, daily_stats, active_source_name = load_data(FLIGHTS_PATH, DAILY_PATH)
 flights = derive_time_features(flights_raw)
 
+# Relevante Spaltennamen dynamisch bestimmen
 origin_col = pick_col(
     flights, ["origin", "origin_airport", "src", "source_airport", "airport_code"]
 )
 dest_col = pick_col(flights, ["dest", "destination", "dst", "dest_airport"])
 delay_col = pick_col(flights, ["dep_delay_min", "dep_delay", "departure_delay"])
 
-# --- Sidebar: Operations Controls ---
+# ------------------------------------------------------------------------------
+# Sidebar: Operations Controls (Filter & Schwellenwerte)
+# ------------------------------------------------------------------------------
 with st.sidebar:
     st.markdown("## Operations Controls")
 
@@ -319,9 +380,11 @@ with st.sidebar:
     )
 
     st.markdown("---")
-    st.caption("Pipeline: `passenger_flow_pipeline.ipynb` → Parquet")
+    st.caption(f"Quelle: `{active_source_name}`")
 
-# --- Filter anwenden ---
+# ------------------------------------------------------------------------------
+# Filter auf den Arbeits-DataFrame `f` anwenden
+# ------------------------------------------------------------------------------
 f = flights.copy()
 if origin_col and selected_origins:
     f = f[f[origin_col].astype(str).isin(selected_origins)]
@@ -342,7 +405,9 @@ if "is_cancelled" in f.columns:
     elif flight_status == "Cancelled Only":
         f = f[f["is_cancelled"]]
 
-# --- Header ---
+# ------------------------------------------------------------------------------
+# Header-Leiste
+# ------------------------------------------------------------------------------
 st.markdown(
     """
     <div class="header-bar">
@@ -356,7 +421,9 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# --- KPI-Berechnung ---
+# ------------------------------------------------------------------------------
+# KPI-Berechnung & 5 Karten
+# ------------------------------------------------------------------------------
 total_flights = len(f)
 delays = (
     pd.to_numeric(f[delay_col], errors="coerce").dropna()
@@ -377,7 +444,7 @@ pax_label = (
 k1, k2, k3, k4, k5 = st.columns(5)
 with k1:
     st.markdown(
-        f"""<div class="kpi-card"><div class="kpi-label">Total Flights (Filtered)</div><div class="kpi-value">{total_flights:,}</div><div class="kpi-badge-neutral">Parquet Export</div></div>""",
+        f"""<div class="kpi-card"><div class="kpi-label">Total Flights (Filtered)</div><div class="kpi-value">{total_flights:,}</div><div class="kpi-badge-neutral">{active_source_name}</div></div>""",
         unsafe_allow_html=True,
     )
 with k2:
@@ -406,7 +473,9 @@ with k5:
 
 st.markdown("<br>", unsafe_allow_html=True)
 
-# --- 4 Tabs ---
+# ------------------------------------------------------------------------------
+# Tabs (4 Analysebereiche)
+# ------------------------------------------------------------------------------
 tab1, tab2, tab3, tab4 = st.tabs([
     "Terminal Capacity & Peak Flows",
     "SLA & Delay Diagnostics",
@@ -418,185 +487,181 @@ with tab1:
     c_left, c_right = st.columns([1.25, 1])
 
     with c_left:
-        st.markdown('<div class="section-card">', unsafe_allow_html=True)
-        st.subheader("Hourly Flight & Passenger Flow Heatmap (Day × Hour)")
-        hm_df = f.dropna(subset=["_dow", "_hour"]).copy()
-        if len(hm_df):
-            pivot_hm = hm_df.pivot_table(
-                index="_dow",
-                columns="_hour",
-                values="_pax",
-                aggfunc="sum",
-                observed=False,
-            ).fillna(0)
-            fig_hm = px.imshow(
-                pivot_hm,
-                aspect="auto",
-                color_continuous_scale="YlOrRd",
-                labels={"x": "Hour of Day", "y": "Day of Week", "color": "Pax"},
-            )
-            fig_hm.update_layout(height=360, margin=dict(l=10, r=10, t=20, b=10))
-            st.plotly_chart(fig_hm, width="stretch")
-        else:
-            st.info("Keine Datum-/Zeitspalten für die Heatmap erkannt.")
-        st.markdown("</div>", unsafe_allow_html=True)
+        with st.container(border=True):
+            st.subheader("Hourly Flight & Passenger Flow Heatmap (Day × Hour)")
+            hm_df = f.dropna(subset=["_dow", "_hour"]).copy()
+            if len(hm_df):
+                pivot_hm = hm_df.pivot_table(
+                    index="_dow",
+                    columns="_hour",
+                    values="_pax",
+                    aggfunc="sum",
+                    observed=False,
+                ).fillna(0)
+                fig_hm = px.imshow(
+                    pivot_hm,
+                    aspect="auto",
+                    color_continuous_scale="YlOrRd",
+                    labels={"x": "Hour of Day", "y": "Day of Week", "color": "Pax"},
+                )
+                style_fig(fig_hm, height=360)
+                st.plotly_chart(fig_hm, use_container_width=True)
+            else:
+                st.info("Keine Datum-/Zeitspalten für die Heatmap erkannt.")
 
     with c_right:
-        st.markdown('<div class="section-card">', unsafe_allow_html=True)
-        st.subheader("Passenger Load vs. Terminal Capacity Limit")
-        hr_df = (
-            f.dropna(subset=["_hour"])
-            .groupby("_hour", as_index=False)["_pax"]
-            .sum()
-            .sort_values("_hour")
-        )
-        if len(hr_df):
-            fig_cap = go.Figure()
-            fig_cap.add_trace(
-                go.Scatter(
-                    x=hr_df["_hour"],
-                    y=hr_df["_pax"],
-                    mode="lines+markers",
-                    name="Hourly Load",
-                    line=dict(color="#0F233C", width=2.5),
+        with st.container(border=True):
+            st.subheader("Passenger Load vs. Terminal Capacity Limit")
+            hr_df = (
+                f.dropna(subset=["_hour"])
+                .groupby("_hour", as_index=False)["_pax"]
+                .sum()
+                .sort_values("_hour")
+            )
+            if len(hr_df):
+                fig_cap = go.Figure()
+                fig_cap.add_trace(
+                    go.Scatter(
+                        x=hr_df["_hour"],
+                        y=hr_df["_pax"],
+                        mode="lines+markers",
+                        name="Hourly Load",
+                        line=dict(color="#0F233C", width=2.5),
+                    )
                 )
-            )
-            fig_cap.add_hline(
-                y=cap_limit,
-                line_dash="dash",
-                line_color="#0F233C",
-                annotation_text=f"Limit: {cap_limit:,} pax/hr",
-            )
-            fig_cap.update_layout(
-                height=360,
-                xaxis_title="Hour of Day",
-                yaxis_title="Passengers",
-                margin=dict(l=10, r=10, t=20, b=10),
-            )
-            st.plotly_chart(fig_cap, width="stretch")
-        else:
-            st.info("Keine Stundenwerte verfügbar.")
-        st.markdown("</div>", unsafe_allow_html=True)
+                fig_cap.add_hline(
+                    y=cap_limit,
+                    line_dash="dash",
+                    line_color="#B91C1C",
+                    annotation_text=f"Limit: {cap_limit:,} pax/hr",
+                )
+                fig_cap.update_xaxes(title_text="Hour of Day")
+                fig_cap.update_yaxes(title_text="Passengers")
+                style_fig(fig_cap, height=360)
+                st.plotly_chart(fig_cap, use_container_width=True)
+            else:
+                st.info("Keine Stundenwerte verfügbar.")
 
     if origin_col:
-        st.markdown('<div class="section-card">', unsafe_allow_html=True)
-        st.subheader("Critical Hub Bottleneck Summary")
-        hub_tbl = (
-            f.groupby(origin_col, dropna=False)
-            .agg(
-                Scheduled_Flights=(origin_col, "size"),
-                Avg_Delay_Min=(delay_col, "mean") if delay_col else (origin_col, "size"),
-                OTP_Pct=(
-                    delay_col,
-                    lambda s: float(
-                        (pd.to_numeric(s, errors="coerce") <= sla_threshold).mean() * 100
-                    ),
+        with st.container(border=True):
+            st.subheader("Critical Hub Bottleneck Summary")
+            hub_tbl = (
+                f.groupby(origin_col, dropna=False)
+                .agg(
+                    Scheduled_Flights=(origin_col, "size"),
+                    Avg_Delay_Min=(delay_col, "mean") if delay_col else (origin_col, "size"),
+                    OTP_Pct=(
+                        delay_col,
+                        lambda s: float(
+                            (pd.to_numeric(s, errors="coerce") <= sla_threshold).mean() * 100
+                        ),
+                    )
+                    if delay_col
+                    else (origin_col, "size"),
+                    Est_Pax=("_pax", "sum"),
                 )
-                if delay_col
-                else (origin_col, "size"),
-                Est_Pax=("_pax", "sum"),
+                .reset_index()
+                .sort_values("Scheduled_Flights", ascending=False)
+                .head(15)
             )
-            .reset_index()
-            .sort_values("Scheduled_Flights", ascending=False)
-            .head(15)
-        )
-        if delay_col:
-            hub_tbl["Avg_Delay_Min"] = hub_tbl["Avg_Delay_Min"].round(1)
-            hub_tbl["OTP_Pct"] = hub_tbl["OTP_Pct"].round(1)
-        hub_tbl["Est_Pax"] = hub_tbl["Est_Pax"].round(0).astype(int)
-        st.dataframe(hub_tbl, width="stretch", hide_index=True)
-        st.markdown("</div>", unsafe_allow_html=True)
+            if delay_col:
+                hub_tbl["Avg_Delay_Min"] = hub_tbl["Avg_Delay_Min"].round(1)
+                hub_tbl["OTP_Pct"] = hub_tbl["OTP_Pct"].round(1)
+            hub_tbl["Est_Pax"] = hub_tbl["Est_Pax"].round(0).astype(int)
+            st.dataframe(hub_tbl, use_container_width=True, hide_index=True)
 
 with tab2:
     c1, c2 = st.columns(2)
     with c1:
-        st.markdown('<div class="section-card">', unsafe_allow_html=True)
-        st.subheader("SLA Bucket Distribution")
-        if "sla_bucket" in f.columns:
-            b_df = f["sla_bucket"].value_counts().reset_index()
-            b_df.columns = ["sla_bucket", "flights"]
-            fig_b = px.bar(b_df, x="sla_bucket", y="flights", color="sla_bucket")
-            fig_b.update_layout(height=340, showlegend=False)
-            st.plotly_chart(fig_b, width="stretch")
-        st.markdown("</div>", unsafe_allow_html=True)
+        with st.container(border=True):
+            st.subheader("SLA Bucket Distribution")
+            if "sla_bucket" in f.columns:
+                b_df = f["sla_bucket"].value_counts().reset_index()
+                b_df.columns = ["sla_bucket", "flights"]
+                fig_b = px.bar(b_df, x="sla_bucket", y="flights", color="sla_bucket")
+                style_fig(fig_b, height=340)
+                fig_b.update_layout(showlegend=False)
+                st.plotly_chart(fig_b, use_container_width=True)
+            else:
+                st.info("Keine Spalte `sla_bucket` im Export vorhanden.")
 
     with c2:
-        st.markdown('<div class="section-card">', unsafe_allow_html=True)
-        st.subheader("Root Cause Breakdown (Delay Columns)")
-        cause_cols = [
-            c
-            for c in [
-                "carrier_delay",
-                "weather_delay",
-                "nas_delay",
-                "security_delay",
-                "late_aircraft_delay",
+        with st.container(border=True):
+            st.subheader("Root Cause Breakdown (Delay Columns)")
+            cause_cols = [
+                c
+                for c in [
+                    "carrier_delay",
+                    "weather_delay",
+                    "nas_delay",
+                    "security_delay",
+                    "late_aircraft_delay",
+                ]
+                if c in f.columns
             ]
-            if c in f.columns
-        ]
-        if cause_cols:
-            means = (
-                f[cause_cols]
-                .apply(pd.to_numeric, errors="coerce")
-                .mean()
-                .fillna(0)
-                .sort_values(ascending=True)
-            )
-            fig_c = px.bar(
-                x=means.values,
-                y=means.index,
-                orientation="h",
-                labels={"x": "Avg Delay (min)", "y": "Cause"},
-            )
-            fig_c.update_layout(height=340)
-            st.plotly_chart(fig_c, width="stretch")
-        else:
-            st.info(
-                "Keine Ursachen-Spalten (carrier_delay, late_aircraft_delay etc.) im Export vorhanden."
-            )
-        st.markdown("</div>", unsafe_allow_html=True)
+            if cause_cols:
+                means = (
+                    f[cause_cols]
+                    .apply(pd.to_numeric, errors="coerce")
+                    .mean()
+                    .fillna(0)
+                    .sort_values(ascending=True)
+                )
+                fig_c = px.bar(
+                    x=means.values,
+                    y=means.index,
+                    orientation="h",
+                    labels={"x": "Avg Delay (min)", "y": "Cause"},
+                )
+                style_fig(fig_c, height=340)
+                st.plotly_chart(fig_c, use_container_width=True)
+            else:
+                st.info(
+                    "Keine Ursachen-Spalten (carrier_delay, late_aircraft_delay etc.) im Export vorhanden."
+                )
 
 with tab3:
     c1, c2 = st.columns(2)
     with c1:
-        st.markdown('<div class="section-card">', unsafe_allow_html=True)
-        st.subheader("Top Airlines by Flight Volume")
-        al_df = f["_airline"].value_counts().head(15).reset_index()
-        al_df.columns = ["airline", "flights"]
-        st.plotly_chart(
-            px.bar(al_df, x="flights", y="airline", orientation="h"), width="stretch"
-        )
-        st.markdown("</div>", unsafe_allow_html=True)
+        with st.container(border=True):
+            st.subheader("Top Airlines by Flight Volume")
+            al_df = f["_airline"].value_counts().head(15).reset_index()
+            al_df.columns = ["airline", "flights"]
+            fig_al = px.bar(al_df, x="flights", y="airline", orientation="h")
+            style_fig(fig_al, height=360)
+            st.plotly_chart(fig_al, use_container_width=True)
 
     with c2:
-        st.markdown('<div class="section-card">', unsafe_allow_html=True)
-        st.subheader("Top Routes (Origin → Dest)")
-        if origin_col and dest_col:
-            rt = (
-                (f[origin_col].astype(str) + " → " + f[dest_col].astype(str))
-                .value_counts()
-                .head(15)
-                .reset_index()
-            )
-            rt.columns = ["route", "flights"]
-            st.plotly_chart(
-                px.bar(rt, x="flights", y="route", orientation="h"), width="stretch"
-            )
-        else:
-            st.info("Keine Destination-Spalte gefunden.")
-        st.markdown("</div>", unsafe_allow_html=True)
+        with st.container(border=True):
+            st.subheader("Top Routes (Origin → Dest)")
+            if origin_col and dest_col:
+                rt = (
+                    (f[origin_col].astype(str) + " → " + f[dest_col].astype(str))
+                    .value_counts()
+                    .head(15)
+                    .reset_index()
+                )
+                rt.columns = ["route", "flights"]
+                fig_rt = px.bar(rt, x="flights", y="route", orientation="h")
+                style_fig(fig_rt, height=360)
+                st.plotly_chart(fig_rt, use_container_width=True)
+            else:
+                st.info("Keine Destination-Spalte gefunden.")
 
 with tab4:
-    st.markdown('<div class="section-card">', unsafe_allow_html=True)
-    st.subheader("Pipeline & Schema Audit")
-    st.write(f"Rows: **{len(flights_raw):,}** · Columns: **{flights_raw.shape[1]}**")
-    audit_df = pd.DataFrame(
-        {
-            "dtype": flights_raw.dtypes.astype(str),
-            "null_pct": (flights_raw.isna().mean() * 100).round(2),
-            "unique": flights_raw.nunique(dropna=True),
-        }
-    ).sort_values("null_pct", ascending=False)
-    st.dataframe(audit_df, width="stretch")
-    st.markdown("</div>", unsafe_allow_html=True)
+    with st.container(border=True):
+        st.subheader("Pipeline & Schema Audit")
+        st.write(
+            f"Active file: **`{active_source_name}`** · "
+            f"Rows: **{len(flights_raw):,}** · Columns: **{flights_raw.shape[1]}**"
+        )
+        audit_df = pd.DataFrame(
+            {
+                "dtype": flights_raw.dtypes.astype(str),
+                "null_pct": (flights_raw.isna().mean() * 100).round(2),
+                "unique": flights_raw.nunique(dropna=True),
+            }
+        ).sort_values("null_pct", ascending=False)
+        st.dataframe(audit_df, use_container_width=True)
+
 
